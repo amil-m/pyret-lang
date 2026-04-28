@@ -124,6 +124,7 @@ define("pyret-base/js/pyret-tokenizer", ["jglr/jglr"], function(E) {
     {name: "ISNOTEQUALTILDE", val: "is-not=~", parenIsForExp: true},
     {name: "ISNOTSPACESHIP", val: "is-not<=>", parenIsForExp: true},
     {name: "ISROUGHLY", val: "is-roughly", parenIsForExp: true},
+    {name: "ISNOTROUGHLY", val: "is-not-roughly", parenIsForExp: true},
     {name: "ISSPACESHIP", val: "is<=>", parenIsForExp: true},
     {name: "BECAUSE", val: "because", parenIsForExp: true},
     {name: "LAM", val: "lam"},
@@ -157,6 +158,7 @@ define("pyret-base/js/pyret-tokenizer", ["jglr/jglr"], function(E) {
     {name: "TYPE", val: "type"},
     {name: "TYPE-LET", val: "type-let"},
     {name: "USING", val: "using"},
+    {name: "USE", val: "use"},
     {name: "VAR", val: "var"},
     {name: "SATISFIESNOT", val: "violates", parenIsForExp: true},
     {name: "WHEN", val: "when", parenIsForExp: true}
@@ -191,7 +193,7 @@ define("pyret-base/js/pyret-tokenizer", ["jglr/jglr"], function(E) {
     new RegExp("```(?:" +
                "\\\\[01234567]{1,3}" +
                "|\\\\x[0-9a-fA-F]{1,2}" +
-               "|\\\\u[0-9a-fA-f]{1,4}" +
+               "|\\\\u[0-9a-fA-F]{1,4}" +
                "|\\\\[\\\\nrt\"\'`]" +
                "|`{1,2}(?!`)" +
                "|[^`\\\\])*```", "g"); // NOTE: Allow unescaped newlines
@@ -199,14 +201,14 @@ define("pyret-base/js/pyret-tokenizer", ["jglr/jglr"], function(E) {
     new RegExp("\"(?:" +
                "\\\\[01234567]{1,3}" +
                "|\\\\x[0-9a-fA-F]{1,2}" +
-               "|\\\\u[0-9a-fA-f]{1,4}" +
+               "|\\\\u[0-9a-fA-F]{1,4}" +
                "|\\\\[\\\\nrt\"\']" +
                "|[^\\\\\"\n\r])*\"", "g");
   const squot_str =
     new RegExp("\'(?:" +
                "\\\\[01234567]{1,3}" +
                "|\\\\x[0-9a-fA-F]{1,2}" +
-               "|\\\\u[0-9a-fA-f]{1,4}" +
+               "|\\\\u[0-9a-fA-F]{1,4}" +
                "|\\\\[\\\\nrt\"\']" +
                "|[^\\\\\'\n\r])*\'", "g");
 

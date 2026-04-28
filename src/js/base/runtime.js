@@ -4964,6 +4964,12 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         return thisRuntime.ffi.makeList([thisRuntime.makeString(s.slice(0, idx)),
                                          thisRuntime.makeString(s.slice(idx + splitstr.length))]);
     }
+    var string_trim = function(s) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-trim"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("Strings", "string-trim",
+        s, thisRuntime.String);
+      return thisRuntime.makeString(s.trim());
+    }
     var string_charat = function(s, n) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-char-at"], 2, $a, false); }
       thisRuntime.checkArgsInternal2("Strings", "string-char-at",
@@ -5993,6 +5999,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'string-replace': makeFunction(string_replace, "string-replace"),
       'string-split': makeFunction(string_split, "string-split"),
       'string-split-all': makeFunction(string_split_all, "string-split-all"),
+      'string-trim': makeFunction(string_trim, "string-trim"),
       'string-char-at': makeFunction(string_charat, "string-char-at"),
       'string-toupper': makeFunction(string_toupper, "string-toupper"),
       'string-to-upper': makeFunction(string_toupper, "string-to-upper"),

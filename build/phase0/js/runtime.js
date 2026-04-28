@@ -15,6 +15,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
   var codePointAt = codePoint.codePointAt;
   var fromCodePoint = codePoint.fromCodePoint;
 
+  const MAX_ARRAY_SIZE = 4294967295;
+
   /**
      Creates a Pyret runtime
      @param {{stdout : function(string), initialGas : number}}
@@ -229,22 +231,30 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         }
         return s;
       } else if (thisRuntime.ffi.isVSRow(val)) {
-        if (!AsciiTable){
-          AsciiTable = require("ascii-table");
-        }
         var headers = thisRuntime.getField(val, "headers");
         var rowVals = thisRuntime.getField(val, "values");
         headers = headers.map(function(h){ return renderValueSkeleton(h, values); });
         rowVals = rowVals.map(function(v) { return renderValueSkeleton(v, values); });
-        var row = [];
-        for (var i = 0; i < headers.length; i++) {
-          row.push(headers[i]);
-          row.push(rowVals[i]);
+        if (!util.isBrowser()) {
+          if (!AsciiTable){
+            AsciiTable = require("ascii-table");
+          }
+          var row = [];
+          for (var i = 0; i < headers.length; i++) {
+            row.push(headers[i]);
+            row.push(rowVals[i]);
+          }
+          var table = new AsciiTable();
+          table.addRow(row);
+          return table.toString();
+        } else {
+          var row = [];
+          for (var i = 0; i < headers.length; i++) {
+            row.push(JSON.stringify(headers[i]) + " => " + rowVals[i]);
+          }
+          return "[row: " + row.join(", ") + "]";
         }
-        var table = new AsciiTable();
-        table.addRow(row);
-        return table.toString();
-      } else if (thisRuntime.ffi.isVSTable(val)) {
+      } else if (thisRuntime.ffi.isVSTable(val) || thisRuntime.ffi.isVSTableTruncated(val)) {
         // Do this for now until we decide on a string
         // representation
         if (util.isBrowser()) {
@@ -269,10 +279,30 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
           }
           rows.push(curRow);
         }
-        return new AsciiTable().fromJSON({
+        const tableStr = new AsciiTable().fromJSON({
           heading: headers,
           rows: rows
         }).toString();
+        if(thisRuntime.ffi.isVSTableTruncated(val)) {
+          return tableStr + `\n[rendered ${rows.length} of ${thisRuntime.getField(val, "total-rows")} rows]`;
+        }
+        else {
+          return tableStr;
+        }
+      } else if (thisRuntime.ffi.isVSMatrix(val)) {
+        var ret = [];
+        var rows = thisRuntime.getField(val, "rows");
+        var cols = thisRuntime.getField(val, "cols");
+        var items = thisRuntime.getField(val, "items");
+        var i = 0;
+        for (var row = 0; row < rows; row++) {
+          var curRow = [];
+          for (var col = 0; col < cols; col++) {
+            curRow.push(renderValueSkeleton(items[i++], values));
+          }
+          ret.push("[" + curRow.join(", ") + "]");
+        }
+        return "[" + ret.join(", ") + "]";
       }
     }
 
@@ -507,6 +537,13 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       return val.extendWith(extension);
     }
 
+    function recordConcat(left, right) {
+      if(!isObject(left) || !isObject(right)) {
+        thisRuntime.ffi.throwMessageException("(Internal merge) Tried to extend a non-object");
+      }
+      return left.extendWith(right.dict);
+    }
+
     /**
        Gets the field from an object of the given name
        -Returns the raw field value
@@ -700,7 +737,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       this.app   = fun;
 
       /**@type {string}*/
-      this.name = name || "<anonymous function>";
+      this.name = name || "anonymous";
     }
 
     /**Clones the function
@@ -748,7 +785,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       this['full_meth']   = full_meth;
 
       /**@type {string}*/
-      this.name = name || "<anonymous method>";
+      this.name = name || "anonymous";
 
     }
 
@@ -1442,12 +1479,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       for (i = 0; i < s.length; i++) {
         var val = s.charCodeAt(i);
         switch(val) {
-        case 7: ret.push('\\a'); break;
-        case 8: ret.push('\\b'); break;
         case 9: ret.push('\\t'); break;
         case 10: ret.push('\\n'); break;
-        case 11: ret.push('\\v'); break;
-        case 12: ret.push('\\f'); break;
         case 13: ret.push('\\r'); break;
         case 34: ret.push('\\"'); break;
         case 92: ret.push('\\\\'); break;
@@ -1722,6 +1755,27 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       else { return toReprJS(val, ReprMethods._tostring); }
     }, "tostring");
 
+    /**
+       Prints the value to the world by passing the repr to stdout
+       @param {!PBase} val
+
+       @return {!PBase} the value given in
+    */
+    var displayAsString = function(val) {
+      if (isString(val)) {
+        theOutsideWorld.stdout(val);
+        return val;
+      }
+      else {
+        return thisRuntime.safeCall(function() {
+          return toReprJS(val, ReprMethods._tostring);
+        }, function(repr) {
+          theOutsideWorld.stdout(repr);
+          return val;
+        }, "display");
+      }
+    }
+
     var print = makeFunction(
       /**
          Prints the value to the world by passing the repr to stdout
@@ -1731,37 +1785,43 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       */
       function(val){
         if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["print"], 1, $a, false); }
-
-        return thisRuntime.safeCall(function() {
-          return display.app(val);
-        }, function(_) {
-          return val;
-        }, "print");
+        return displayAsString(val);
       }, "print");
 
     var display = makeFunction(
       /**
-         Prints the value to the world by passing the repr to stdout
+         Displays the value using whatever parameterized displayRenderer is installed.
+         By default, this behaves the same as `print`.
          @param {!PBase} val
 
          @return {!PBase} the value given in
       */
       function(val){
         if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["display"], 1, $a, false); }
-        if (isString(val)) {
-          theOutsideWorld.stdout(val);
-          return val;
-        }
-        else {
-          return thisRuntime.safeCall(function() {
-            return toReprJS(val, ReprMethods._tostring);
-          }, function(repr) {
-            theOutsideWorld.stdout(repr);
-            return val;
-          }, "display");
-        }
+        var displayRenderer = getParamOrSetDefault("displayRenderer", displayAsString);
+        return displayRenderer(val);
       }, "display");
 
+    /**
+       Prints the value to the world by passing the repr to stderr
+       @param {!PBase} val
+
+       @return {!PBase} the value given in
+    */
+    var errorDisplayAsString = function(val) {
+      if (isString(val)) {
+        theOutsideWorld.stderr(val);
+        return val;
+      }
+      else {
+        return thisRuntime.safeCall(function() {
+          return toReprJS(val, ReprMethods._tostring);
+        }, function(repr) {
+          theOutsideWorld.stderr(repr);
+          return val;
+        }, "display-error");
+      }
+    };
     var print_error = makeFunction(
       /**
          Prints the value to the world by passing the repr to stderr
@@ -1772,11 +1832,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       function(val){
         if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["print-error"], 1, $a, false); }
 
-        return thisRuntime.safeCall(function() {
-          return display_error.app(val);
-        }, function(_) {
-          return val;
-        }, "print-error");
+        return errorDisplayAsString(val);
       }, "print-error");
 
     var display_error = makeFunction(
@@ -1788,18 +1844,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       */
       function(val){
         if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["display-error"], 1, $a, false); }
-        if (isString(val)) {
-          theOutsideWorld.stderr(val);
-          return val;
-        }
-        else {
-          return thisRuntime.safeCall(function() {
-            return toReprJS(val, ReprMethods._tostring);
-          }, function(repr) {
-            theOutsideWorld.stderr(repr);
-            return val;
-          }, "display-error");
-        }
+        var errorDisplayRenderer = getParamOrSetDefault("errorDisplayRenderer", errorDisplayAsString);
+        return errorDisplayRenderer(val);
       }, "display-error");
 
     /********************
@@ -1923,7 +1969,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       else if (thisRuntime.ffi.isUnknown(e1)) { return e1; }
     }
 
-    // equal3 :: PyretVal * PyretVal * Bool * (PyretNum U Undefined) * (Boolean U Undefined) -> EqualityResult
+    // equal3 :: PyretVal * PyretVal * Bool * (PyretNum U Undefined) * (smooth U rel U abs) -> EqualityResult
 
     // JS function from Pyret values to Pyret equality answers
 
@@ -1940,7 +1986,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
 
     // rel is a flag that indicates whether the tolerance should be
     // interpreted as _absolute_ (two numbers are equal +/- tol) or _relative_
-    // (two numbers are equal +/- n * tol, where tol is between 0 and 1)
+    // (two numbers are equal +/- n * tol, where tol is between 0 and 1),
+    // or _smoothed_ (two numbers are equal +/- (n+1) * tol, where tol is between 0 and 1)
 
     // fromWithin is a flag that indicates whether the tolerance came from
     // a call to within() or one of its variants, or whether it was implicit
@@ -1991,13 +2038,16 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
             continue;
           } else if (isNumber(curLeft) && isNumber(curRight)) {
             if (tol) {
-              if (rel) {
-                if (jsnums.roughlyEqualsRel(curLeft, curRight, tol, NumberErrbacks)) {
-                  continue;
-                } else {
-                  toCompare.curAns = thisRuntime.ffi.notEqual.app(current.path, curLeft, curRight);
-                }
-              } else if (jsnums.roughlyEquals(curLeft, curRight, tol, NumberErrbacks)) {
+              var comp;
+              if (rel === TOL_IS_REL) {
+                comp = jsnums.roughlyEqualsRel(curLeft, curRight, tol, false, NumberErrbacks);
+              } else if (rel === TOL_IS_SMOOTH) {
+                comp = jsnums.roughlyEqualsRel(curLeft, curRight, tol, true, NumberErrbacks);
+              } else {
+                // (rel === TOL_IS_ABS)
+                comp = jsnums.roughlyEquals(curLeft, curRight, tol, NumberErrbacks);
+              }
+              if (comp) {
                 continue;
               } else {
                 toCompare.curAns = thisRuntime.ffi.notEqual.app(current.path, curLeft, curRight);
@@ -2202,8 +2252,9 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     var EQUAL_ALWAYS = true;
     var EQUAL_NOW = false;
 
-    var TOL_IS_REL = true;
-    var TOL_IS_ABS = false;
+    var TOL_IS_SMOOTH = "smooth";
+    var TOL_IS_REL = "rel";
+    var TOL_IS_ABS = "abs";
 
     var FROM_WITHIN = true;
     var FROM_OP = false;
@@ -2228,6 +2279,16 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }, "within-rel-now3(...)");
     };
 
+    function equalWithinNow3(relTol) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-now3"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("equality", "within-now3",
+        relTol, thisRuntime.Number);
+      return makeFunction(function(l, r) {
+        if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-now3(...)"], 2, $a, false); }
+        return equal3(l, r, EQUAL_NOW, relTol, TOL_IS_SMOOTH, FROM_WITHIN);
+      }, "within-now3(...)");
+    };
+
     function equalWithinAbs3(tol) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-abs3"], 1, $a, false); }
       thisRuntime.checkArgsInternal1("equality", "within-abs3",
@@ -2247,6 +2308,16 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-rel3(...)"], 2, $a, false); }
         return equal3(l, r, EQUAL_ALWAYS, relTol, TOL_IS_REL, FROM_WITHIN);
       }, "within-rel3(...)");
+    };
+
+    function equalWithin3(relTol) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within3"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("equality", "within3",
+        relTol, thisRuntime.Number);
+      return makeFunction(function(l, r) {
+        if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within3(...)"], 2, $a, false); }
+        return equal3(l, r, EQUAL_ALWAYS, relTol, TOL_IS_SMOOTH, FROM_WITHIN);
+      }, "within3(...)");
     };
 
     function equalityToBool(ans) {
@@ -2305,6 +2376,30 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }, "within-rel(...)");
     };
 
+    function equalWithinNow(relTol) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-now"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("equality", "within-now",
+        relTol, thisRuntime.Number);
+      return makeFunction(function(l, r) {
+        if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within-now(...)"], 2, $a, false); }
+        return safeCall(function () {
+          return equal3(l, r, EQUAL_NOW, relTol, TOL_IS_SMOOTH, FROM_WITHIN);
+        }, equalityToBool, "within-now(...)");
+      }, "within-now(...)");
+    };
+
+    function equalWithin(relTol) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("equality", "within",
+        relTol, thisRuntime.Number);
+      return makeFunction(function(l, r) {
+        if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within(...)"], 2, $a, false); }
+        return safeCall(function () {
+          return equal3(l, r, EQUAL_ALWAYS, relTol, TOL_IS_SMOOTH, FROM_WITHIN);
+        }, equalityToBool, "within(...)");
+      }, "within(...)");
+    };
+
     // JS function from Pyret values to Pyret equality answers
     function equalAlways3(left, right) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["equal-always3"], 2, $a, false); }
@@ -2339,7 +2434,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     // JS function from Pyret values to Pyret equality answers
     function roughlyEqualAlways3(left, right) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["equal-always3"], 2, $a, false); }
-      return equal3(left, right, EQUAL_ALWAYS, ROUGH_TOL, TOL_IS_REL, /*fromWithin?*/false);
+      return equal3(left, right, EQUAL_ALWAYS, ROUGH_TOL, TOL_IS_SMOOTH, /*fromWithin?*/false);
     };
     // JS function from Pyret values to Pyret booleans (or throws)
     function roughlyEqualAlways(v1, v2) {
@@ -2350,19 +2445,19 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         return v1 === v2;
       }
       return safeCall(function() {
-        return equal3(v1, v2, EQUAL_ALWAYS, ROUGH_TOL, TOL_IS_REL, /*fromWithin?*/false);
+        return equal3(v1, v2, EQUAL_ALWAYS, ROUGH_TOL, TOL_IS_SMOOTH, /*fromWithin?*/false);
       }, equalityToBool, "roughly-equal-always");
     };
     // JS function from Pyret values to Pyret equality answers
     function roughlyEqualNow3(left, right) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["equal-now3"], 2, $a, false); }
-      return equal3(left, right, EQUAL_NOW, ROUGH_TOL, TOL_IS_REL, /*fromWithin?*/false);
+      return equal3(left, right, EQUAL_NOW, ROUGH_TOL, TOL_IS_SMOOTH, /*fromWithin?*/false);
     };
     // JS function from Pyret values to Pyret booleans (or throws)
     function roughlyEqualNow(v1, v2) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["equal-now"], 2, $a, false); }
       return safeCall(function() {
-        return equal3(v1, v2, EQUAL_NOW, ROUGH_TOL, TOL_IS_REL, /*fromWithin?*/false);
+        return equal3(v1, v2, EQUAL_NOW, ROUGH_TOL, TOL_IS_SMOOTH, /*fromWithin?*/false);
       }, equalityToBool, "roughly-equal-now");
     };
     
@@ -3043,24 +3138,30 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
 
 
 
-    function PTupleAnn(locs, anns) {
+    function PTupleAnn(locs, anns, optName) {
       this.locs = locs;
       this.anns = anns;
       this.flat = true;
+      this.optName = optName;
       for (var i = 0; i < anns.length; i++) {
         if(!anns[i].flat) { this.flat = false; }
       }
     }
 
-    function makeTupleAnn(locs, anns) {
-      return new PTupleAnn(locs, anns);
+    function makeTupleAnn(locs, anns, optName) {
+      return new PTupleAnn(locs, anns, optName);
+    }
+    PTupleAnn.prototype.nameAsOpt = function() {
+      if (this.optName === undefined) { return thisRuntime.ffi.makeNone(); }
+      return thisRuntime.ffi.makeSome(this.optName);
     }
     PTupleAnn.prototype.check = function(compilerLoc, val) {
       var that = this;
+      var name = this.optName !== undefined ? this.optName : "Tuple";
       if(!isTuple(val)) {
         return thisRuntime.ffi.contractFail(
             makeSrcloc(compilerLoc),
-            thisRuntime.ffi.makeTypeMismatch(val, "Tuple")
+            thisRuntime.ffi.makeTypeMismatch(val, name)
           );
       }
       if(that.anns.length != val.vals.length) {
@@ -3073,7 +3174,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         for(var i = 0; i < that.anns.length; i++) {
           var result = that.anns[i].check(that.locs[i], val.vals[i]);
           if(!thisRuntime.ffi.isOk(result)) {
-            return this.createTupleFailureError(compilerLoc, val, this.anns[i], result);
+            return this.createTupleFailureError(compilerLoc, val, i, result);
             //return result;
           }
         }
@@ -3081,39 +3182,36 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }
 
       // Slow path for annotations with nonflat refinements, which may call back into Pyret
-      function deepCheckFields(remainingAnns) {
-        var thisAnn;
+      function deepCheckFields(curIndex) {
         return safeCall(function() {
-          var thisChecker = remainingAnns.pop();
-          thisAnn = thisChecker;
-          return thisChecker.check(that.locs[that.locs.length - remainingAnns.length], val.vals[remainingAnns.length]);
+          var thisChecker = that.anns[curIndex];
+          return thisChecker.check(that.locs[curIndex], val.vals[curIndex]);
         }, function(result) {
           if(thisRuntime.ffi.isOk(result)) {
-            if(remainingAnns.length === 0) { return thisRuntime.ffi.contractOk; }
-            else { return deepCheckFields(remainingAnns); }
+            if(curIndex === that.anns.length - 1) { return thisRuntime.ffi.contractOk; }
+            else { return deepCheckFields(curIndex + 1); }
           }
           else if(thisRuntime.ffi.isFail(result)) {
-            return that.createTupleFailureError(compilerLoc, val, thisAnn, result);
+            return that.createTupleFailureError(compilerLoc, val, curIndex, result);
             //return ffi.throwMessageException("types are wrong");
           }
         },
         "PTupleAnn:deepCheckFields");
       }
       if(that.anns.length === 0) { return thisRuntime.ffi.contractOk; }
-      else { return deepCheckFields(that.anns.slice()); }
+      else { return deepCheckFields(0); }
     }
     PTupleAnn.prototype.createTupleLengthMismatch = function(compilerLoc, val, annLength, tupLength) {
-      return thisRuntime.ffi.contractFail(compilerLoc, thisRuntime.ffi.makeTupleLengthMismatch(compilerLoc, val, annLength, tupLength));
+      return thisRuntime.ffi.contractFail(
+        compilerLoc,
+        thisRuntime.ffi.makeTupleLengthMismatch(compilerLoc, val, this.nameAsOpt(), annLength, tupLength));
     };
-    PTupleAnn.prototype.createTupleFailureError = function(compilerLoc, val, ann, result) {
-      var that = this;
-      var loc;
-      for(var i = 0; i < that.anns.length; i++) {
-        if(that.anns[i] === ann) { loc = that.locs[i]; }
-      }
+    PTupleAnn.prototype.createTupleFailureError = function(compilerLoc, val, fieldIndex, result) {
+      var loc = this.locs[fieldIndex];
+      var ann = this.anns[fieldIndex];
       return thisRuntime.ffi.contractFail(
         makeSrcloc(compilerLoc),
-        thisRuntime.ffi.makeTupleAnnsFail(val, thisRuntime.ffi.makeList([
+        thisRuntime.ffi.makeTupleAnnsFail(val, this.nameAsOpt(), thisRuntime.ffi.makeList([
             thisRuntime.ffi.makeAnnFailure(
               makeSrcloc(loc),
               ann,
@@ -3130,17 +3228,22 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
 
 
 
-    function PRecordAnn(fields, locs, anns) {
+    function PRecordAnn(fields, locs, anns, optName) {
       this.fields = fields;
       this.locs = locs;
       this.anns = anns;
       this.flat = true;
+      this.optName = optName;
       for (var i = 0; i < fields.length; i++) {
         if(!anns[fields[i]].flat) { this.flat = false; }
       }
     }
-    function makeRecordAnn(fields, locs, anns) {
-      return new PRecordAnn(fields, locs, anns);
+    function makeRecordAnn(fields, locs, anns, optName) {
+      return new PRecordAnn(fields, locs, anns, optName);
+    }
+    PRecordAnn.prototype.nameAsOpt = function() {
+      if (this.optName === undefined) { return thisRuntime.ffi.makeNone(); }
+      return thisRuntime.ffi.makeSome(this.optName);
     }
     PRecordAnn.prototype.createMissingFieldsError = function(compilerLoc, val) {
       var that = this;
@@ -3156,7 +3259,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }
       return thisRuntime.ffi.contractFail(
         makeSrcloc(compilerLoc),
-        thisRuntime.ffi.makeRecordFieldsFail(val, thisRuntime.ffi.makeList(missingFields))
+        thisRuntime.ffi.makeRecordFieldsFail(val, this.nameAsOpt(), thisRuntime.ffi.makeList(missingFields))
       );
     };
     PRecordAnn.prototype.createRecordFailureError = function(compilerLoc, val, field, result) {
@@ -3167,7 +3270,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }
       return thisRuntime.ffi.contractFail(
         makeSrcloc(compilerLoc),
-        thisRuntime.ffi.makeRecordFieldsFail(val, thisRuntime.ffi.makeList([
+        thisRuntime.ffi.makeRecordFieldsFail(val, this.nameAsOpt(), thisRuntime.ffi.makeList([
           thisRuntime.ffi.makeFieldFailure(
             makeSrcloc(loc),
             field,
@@ -3178,10 +3281,11 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     };
     PRecordAnn.prototype.check = function(compilerLoc, val) {
       var that = this;
+      var name = this.optName !== undefined ? this.optName : "record";
       if(!isObject(val)) {
         return thisRuntime.ffi.contractFail(
           makeSrcloc(compilerLoc),
-          thisRuntime.ffi.makeTypeMismatch(val, "Object")
+          thisRuntime.ffi.makeTypeMismatch(val, name)
         );
       }
       for(var i = 0; i < that.fields.length; i++) {
@@ -3203,16 +3307,16 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }
 
       // Slow path: not flat, so need to stack guard
-      function deepCheckFields(remainingFields) {
+      function deepCheckFields(curIndex) {
         var thisField;
         return safeCall(function() {
-          thisField = remainingFields.pop();
+          thisField = that.fields[curIndex];
           var thisChecker = that.anns[thisField];
-          return thisChecker.check(that.locs[that.locs.length - remainingFields.length], getColonField(val, thisField));
+          return thisChecker.check(that.locs[curIndex], getColonField(val, thisField));
         }, function(result) {
           if(thisRuntime.ffi.isOk(result)) {
-            if(remainingFields.length === 0) { return thisRuntime.ffi.contractOk; }
-            else { return deepCheckFields(remainingFields); }
+            if(curIndex === that.locs.length - 1) { return thisRuntime.ffi.contractOk; }
+            else { return deepCheckFields(curIndex + 1); }
           }
           else if(thisRuntime.ffi.isFail(result)) {
             return that.createRecordFailureError(compilerLoc, val, thisField, result);
@@ -3221,7 +3325,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         "PRecordAnn:deepCheckFields");
       }
       if(that.fields.length === 0) { return thisRuntime.ffi.contractOk; }
-      else { return deepCheckFields(that.fields.slice()); }
+      else { return deepCheckFields(0); }
     }
 
     /********************
@@ -3768,6 +3872,20 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       return makePause(pause, resumer);
     }
 
+    function pauseAwait(p) {
+      if(!('then' in p)) { return p; }
+
+      return pauseStack(async (restarter) => {
+        try {
+          const result = await p;
+          return restarter.resume(result);
+        }
+        catch(e) {
+          return restarter.error(e);
+        }
+      });
+    }
+
     function PausePackage() {
       this.resumeVal = null;
       this.errorVal = null;
@@ -4045,6 +4163,18 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       }
     }
 
+    var check_array_size = function(name, size) {
+      checkNumInteger(size);
+      checkNumNonNegative(size);
+      // NOTE(joe):
+      // Per https://www.ecma-international.org/ecma-262/5.1/#sec-9.6, we
+      // couldn't create anything larger anyway atop JS, and 4 billion elements
+      // ought to be enough for anyone (cue laughter from 2050)
+      if(jsnums.greaterThan(size, MAX_ARRAY_SIZE)) {
+        thisRuntime.throwMessageException(name + ": cannot create array larger than " + MAX_ARRAY_SIZE);
+      }
+    }
+
     var raw_array_from_list = function(lst) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-from-list"], 1, $a, false); }
       thisRuntime.checkArgsInternal1("RawArrays", "raw-array-from-list", lst, thisRuntime.List);
@@ -4055,6 +4185,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-of"], 2, $a, false); }
       thisRuntime.checkArgsInternal1("RawArrays", "raw-array-of",
         len, thisRuntime.Number);
+      check_array_size("raw-array-of", len);
       var arr = new Array(len);
       var i = 0;
       while(i < len) {
@@ -4087,6 +4218,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         cleanQuit = false;
         $ans = thisRuntime.makeCont();
       }
+
+      check_array_size("raw-array-build", len);
 
       while (cleanQuit && (curIdx < len)) {
         if (--thisRuntime.RUNGAS <= 0) {
@@ -4146,6 +4279,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         cleanQuit = false;
       }
 
+      check_array_size("raw-array-build-opt", len);
       while (cleanQuit && curIdx < len) {
         if (--thisRuntime.RUNGAS <= 0) {
           thisRuntime.EXN_STACKHEIGHT = 0;
@@ -4190,13 +4324,30 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     };
 
     var raw_array_sort_nums = function(arr, asc) {
-      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-from-list"], 1, $a, false); }
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-from-list"], 2, $a, false); }
       thisRuntime.checkArgsInternal2("RawArrays", "raw-array-sort-nums", arr, thisRuntime.RawArray, asc, thisRuntime.Boolean);
-      const wrappedLT = (x, y) => jsnums.lessThan(x,y)?    1 : jsnums.roughlyEquals(x, y, 0)? 0 : -1;
-      const wrappedGT = (x, y) => jsnums.greaterThan(x,y)? 1 : jsnums.roughlyEquals(x, y, 0)? 0 : -1;
+      const wrappedLT = (x, y) => jsnums.lessThan(x,y)?    -1 : jsnums.roughlyEquals(x, y, 0)? 0 : 1;
+      const wrappedGT = (x, y) => jsnums.greaterThan(x,y)? -1 : jsnums.roughlyEquals(x, y, 0)? 0 : 1;
       arr.sort(asc? wrappedLT : wrappedGT);
       return arr;
     };
+
+    var raw_array_sort_by = function(arr, comp, asc) {
+      if (arguments.length !== 3) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-from-list"], 3, $a, false); }
+      thisRuntime.checkArgsInternal3("RawArrays", "raw-array-sort-by", arr, thisRuntime.RawArray, comp, thisRuntime.Function, asc, thisRuntime.Boolean);
+      return thisRuntime.safeCall(function() {
+        debugger
+        return raw_array_map(comp, arr);
+      }, function (arrKeys) {
+        debugger
+        const zipped = arr.map((v, i) => [v, arrKeys[i]]);
+        const compLT = (x, y) => jsnums.lessThan(x[1], y[1])? -1 : jsnums.roughlyEquals(x[1], y[1], 0) ? 0 : 1;
+        const compGT = (x, y) => jsnums.greaterThan(x[1], y[1])? -1 : jsnums.roughlyEquals(x[1], y[1], 0) ? 0 : 1;
+        zipped.sort(asc ? compLT : compGT);
+        return zipped.map((v) => v[0]);
+      }, "raw_array_sort_by");
+    };
+      
 
     var raw_array_obj_destructure = function(arr, keys) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-obj-destructure"], 2, $a, false); }
@@ -4248,6 +4399,12 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       return arr.concat(other);
     };
 
+    var raw_array_duplicate = function(arr) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-duplicate"], 1, $a); }
+      thisRuntime.checkArray(arr);
+      return [].concat(arr);
+    }
+
     var raw_array_maker = makeObject({
       make:  makeFunction(raw_array_constructor, "raw-array:make"),
       make0: makeFunction(function() { return []; }, "raw-array:make0"),
@@ -4262,7 +4419,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       if (arguments.length !== 4) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["raw-array-fold"], 4, $a, false); }
       thisRuntime.checkArgsInternalInline("RawArrays", "raw-array-fold",
         f, thisRuntime.Function, init, thisRuntime.Any, arr, thisRuntime.RawArray, start, thisRuntime.Number);
-      var currentIndex = start - 1;
+      var currentIndex = -1;
       var currentAcc = init;
       var length = arr.length;
       function foldHelp() {
@@ -4272,7 +4429,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
             return thisRuntime.makeCont();
           }
           currentIndex += 1;
-          var res = f.app(currentAcc, arr[currentIndex], currentIndex);
+          var res = f.app(currentAcc, arr[currentIndex], currentIndex + start);
           if(isContinuation(res)) { return res; }
           currentAcc = res;
         }
@@ -4579,7 +4736,10 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
           currentLst = thisRuntime.getColonField(currentLst, "rest");
           var res = f.app(currentFst);
           if(isContinuation(res)) { return res; }
-          if(res) {
+          if(!(isBoolean(res))) {
+            return thisRuntime.ffi.throwNonBooleanCondition(["raw-list-filter"], "Boolean", res);
+          }
+          if(isPyretTrue(res)){
             currentAcc.push(currentFst);
           }
         }
@@ -4804,6 +4964,12 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         return thisRuntime.ffi.makeList([thisRuntime.makeString(s.slice(0, idx)),
                                          thisRuntime.makeString(s.slice(idx + splitstr.length))]);
     }
+    var string_trim = function(s) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-trim"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("Strings", "string-trim",
+        s, thisRuntime.String);
+      return thisRuntime.makeString(s.trim());
+    }
     var string_charat = function(s, n) {
       if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-char-at"], 2, $a, false); }
       thisRuntime.checkArgsInternal2("Strings", "string-char-at",
@@ -4839,6 +5005,23 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       thisRuntime.checkArgsInternal2("Strings", "string-index-of",
         s, thisRuntime.String, find, thisRuntime.String);
       return thisRuntime.makeNumberBig(s.indexOf(find));
+    }
+    var string_findIndexOpt = function(s, find) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-find-opt"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Strings", "string-find-opt",
+        s, thisRuntime.String, find, thisRuntime.String);
+      var idx = s.indexOf(find);
+      if (jsnums.lessThan(idx, 0)) return thisRuntime.ffi.makeNone();
+      return thisRuntime.ffi.makeSome(thisRuntime.makeNumberBig(idx));
+    }
+    var string_getIndex = function(s, find) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-get-index"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Strings", "string-find",
+        s, thisRuntime.String, find, thisRuntime.String);
+      var idx = s.indexOf(find);
+      if (jsnums.lessThan(idx, 0))
+        thisRuntime.ffi.throwMessageException(`string-find: Target string \"${find}\" was not found inside source string \"${s}\"`);
+      return thisRuntime.makeNumberBig(idx);
     }
     var string_to_code_point = function(s) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["string-to-code-point"], 1, $a, false); }
@@ -4953,8 +5136,19 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["from within-rel"], 2, $a, false); }
         thisRuntime.checkArgsInternal2("Numbers", "from within-rel",
           l, thisRuntime.Number, r, thisRuntime.Number);
-        return makeBoolean(jsnums.roughlyEqualsRel(l, r, relTol, NumberErrbacks));
+        return makeBoolean(jsnums.roughlyEqualsRel(l, r, relTol, false, NumberErrbacks));
       }, "num-within-rel(...)");
+    }
+
+    var num_within = function(relTol) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["within"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("Numbers", "within", relTol, thisRuntime.Number);
+      return makeFunction(function(l, r) {
+        if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["from within"], 2, $a, false); }
+        thisRuntime.checkArgsInternal2("Numbers", "from within",
+          l, thisRuntime.Number, r, thisRuntime.Number);
+        return makeBoolean(jsnums.roughlyEqualsRel(l, r, relTol, true, NumberErrbacks));
+      }, "num-within(...)");
     }
 
     var num_max = function(l, r) {
@@ -5036,16 +5230,6 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       return thisRuntime.makeNumberBig(jsnums.remainder(n, m, NumberErrbacks));
     }
 
-    var num_truncate = function(n) {
-      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-truncate"], 1, $a, false); }
-      thisRuntime.checkArgsInternal1("Numbers", "num-truncate",
-        n, thisRuntime.Number);
-      if (jsnums.greaterThanOrEqual(n, 0, NumberErrbacks)) {
-        return thisRuntime.makeNumberBig(jsnums.floor(n, NumberErrbacks));
-      } else {
-        return thisRuntime.makeNumberBig(jsnums.ceiling(n, NumberErrbacks));
-      }
-    }
     var num_sqrt = function(n) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-sqrt"], 1, $a, false); }
       thisRuntime.checkArgsInternal1("Numbers", "num-sqrt",
@@ -5058,9 +5242,19 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
         n, thisRuntime.Number);
       return thisRuntime.makeNumberBig(jsnums.sqr(n, NumberErrbacks));
     }
+    var num_truncate = function(n) {
+      if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-truncate"], 1, $a, false); }
+      thisRuntime.checkArgsInternal1("Numbers", "num-truncate",
+        n, thisRuntime.Number);
+      if (jsnums.greaterThanOrEqual(n, 0, NumberErrbacks)) {
+        return thisRuntime.makeNumberBig(jsnums.floor(n, NumberErrbacks));
+      } else {
+        return thisRuntime.makeNumberBig(jsnums.ceiling(n, NumberErrbacks));
+      }
+    }
     var num_ceiling = function(n) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-ceiling"], 1, $a, false); }
-      thisRuntime.checkArgsInternal1("Numbers", "num-celing",
+      thisRuntime.checkArgsInternal1("Numbers", "num-ceiling",
         n, thisRuntime.Number);
       return thisRuntime.makeNumberBig(jsnums.ceiling(n, NumberErrbacks));
     }
@@ -5081,6 +5275,76 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       thisRuntime.checkArgsInternal1("Numbers", "num-round-even",
         n, thisRuntime.Number);
       return thisRuntime.makeNumberBig(jsnums.roundEven(n, NumberErrbacks));
+    }
+    var num_truncate_digits = function(n, digits) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-truncate-digits"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-truncate-digits",
+                                     n, thisRuntime.Number, digits, thisRuntime.NumInteger);
+      var tenDigits = jsnums.expt(10, digits, NumberErrbacks);
+      return jsnums.divide(num_truncate(jsnums.multiply(n, tenDigits, NumberErrbacks)), tenDigits, NumberErrbacks);
+    }
+    var num_ceiling_digits = function(n, digits) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-ceiling"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-ceiling-digits",
+                                     n, thisRuntime.Number, digits, thisRuntime.NumInteger);
+      var tenDigits = jsnums.expt(10, digits, NumberErrbacks);
+      return jsnums.divide(num_ceiling(jsnums.multiply(n, tenDigits, NumberErrbacks)), tenDigits, NumberErrbacks);
+    }
+    var num_floor_digits = function(n, digits) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-floor"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-floor-digits",
+                                     n, thisRuntime.Number, digits, thisRuntime.NumInteger);
+      var tenDigits = jsnums.expt(10, digits, NumberErrbacks);
+      return jsnums.divide(num_floor(jsnums.multiply(n, tenDigits, NumberErrbacks)), tenDigits, NumberErrbacks);
+    }
+    var num_round_digits = function(n, digits) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-round"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-round-digits",
+                                     n, thisRuntime.Number, digits, thisRuntime.NumInteger);
+      var tenDigits = jsnums.expt(10, digits, NumberErrbacks);
+      return jsnums.divide(num_round(jsnums.multiply(n, tenDigits, NumberErrbacks)), tenDigits, NumberErrbacks);
+    }
+    var num_round_even_digits = function(n, digits) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-round-even"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-round-even-digits",
+                                     n, thisRuntime.Number, digits, thisRuntime.NumInteger);
+      var tenDigits = jsnums.expt(10, digits, NumberErrbacks);
+      return jsnums.divide(num_round_even(jsnums.multiply(n, tenDigits, NumberErrbacks)), tenDigits, NumberErrbacks);
+    }
+    var num_truncate_place = function(n, place) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-truncate-place"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-truncate-place",
+                                     n, thisRuntime.Number, place, thisRuntime.NumInteger);
+      var tenPlace = jsnums.expt(10, place, NumberErrbacks);
+      return jsnums.multiply(num_truncate(jsnums.divide(n, tenPlace, NumberErrbacks)), tenPlace, NumberErrbacks);
+    }
+    var num_ceiling_place = function(n, place) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-ceiling"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-ceiling-place",
+                                     n, thisRuntime.Number, place, thisRuntime.NumInteger);
+      var tenPlace = jsnums.expt(10, place, NumberErrbacks);
+      return jsnums.multiply(num_ceiling(jsnums.divide(n, tenPlace, NumberErrbacks)), tenPlace, NumberErrbacks);
+    }
+    var num_floor_place = function(n, place) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-floor"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-floor-place",
+                                     n, thisRuntime.Number, place, thisRuntime.NumInteger);
+      var tenPlace = jsnums.expt(10, place, NumberErrbacks);
+      return jsnums.multiply(num_floor(jsnums.divide(n, tenPlace, NumberErrbacks)), tenPlace, NumberErrbacks);
+    }
+    var num_round_place = function(n, place) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-round"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-round-place",
+                                     n, thisRuntime.Number, place, thisRuntime.NumInteger);
+      var tenPlace = jsnums.expt(10, place, NumberErrbacks);
+      return jsnums.multiply(num_round(jsnums.divide(n, tenPlace, NumberErrbacks)), tenPlace, NumberErrbacks);
+    }
+    var num_round_even_place = function(n, place) {
+      if (arguments.length !== 2) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-round-even"], 2, $a, false); }
+      thisRuntime.checkArgsInternal2("Numbers", "num-round-even-place",
+                                     n, thisRuntime.Number, place, thisRuntime.NumInteger);
+      var tenPlace = jsnums.expt(10, place, NumberErrbacks);
+      return jsnums.multiply(num_round_even(jsnums.divide(n, tenPlace, NumberErrbacks)), tenPlace, NumberErrbacks);
     }
     var num_log = function(n) {
       if (arguments.length !== 1) { var $a=new Array(arguments.length); for (var $i=0;$i<arguments.length;$i++) { $a[$i]=arguments[$i]; } throw thisRuntime.ffi.throwArityErrorC(["num-log"], 1, $a, false); }
@@ -5526,10 +5790,12 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
 
       'raw-array-from-list': makeFunction(raw_array_from_list, "raw-array-from-list"),
       'raw-array-sort-nums': makeFunction(raw_array_sort_nums,"raw-array-sort-nums"),
+      'raw-array-sort-by': makeFunction(raw_array_sort_by,"raw-array-sort-by"),
       'get-value': makeFunction(getValue, "get-value"),
       'has-field': makeFunction(hasField, "has-field"),
 
       'raw-each-loop': makeFunction(eachLoop, "raw-each-loop"),
+      'raw-array-to-list': makeFunction(raw_array_to_list, "raw-array-to-list"),
       'raw-list-map': makeFunction(raw_list_map, "raw-list-map"),
       'raw-list-filter': makeFunction(raw_list_filter, "raw-list-filter"),
       'raw-list-fold': makeFunction(raw_list_fold, "raw-list-fold"),
@@ -5543,6 +5809,9 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'spy': makeFunction(spy, "spy"),
 
       'within-rel3' : makeFunction(equalWithinRel3, "within-rel3"),
+      'within3' : makeFunction(equalWithin3, "within3"),
+
+      'record-concat': makeFunction(recordConcat, "record-concat")
     });
 
 
@@ -5679,13 +5948,23 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'num-atan2': makeFunction(num_atan2, "num-atan2"),
       'num-modulo': makeFunction(num_modulo, "num-modulo"),
       'num-remainder': makeFunction(num_remainder, "num-remainder"),
-      'num-truncate': makeFunction(num_truncate, "num-truncate"),
       'num-sqrt': makeFunction(num_sqrt, "num-sqrt"),
       'num-sqr': makeFunction(num_sqr, "num-sqr"),
+      'num-truncate': makeFunction(num_truncate, "num-truncate"),
       'num-ceiling': makeFunction(num_ceiling, "num-ceiling"),
       'num-floor': makeFunction(num_floor, "num-floor"),
       'num-round': makeFunction(num_round, "num-round"),
       'num-round-even': makeFunction(num_round_even, "num-round-even"),
+      'num-truncate-digits': makeFunction(num_truncate_digits, "num-truncate"),
+      'num-ceiling-digits': makeFunction(num_ceiling_digits, "num-ceiling-digits"),
+      'num-floor-digits': makeFunction(num_floor_digits, "num-floor-digits"),
+      'num-round-digits': makeFunction(num_round_digits, "num-round-digits"),
+      'num-round-even-digits': makeFunction(num_round_even_digits, "num-round-even-digits"),
+      'num-truncate-place': makeFunction(num_truncate_place, "num-truncate"),
+      'num-ceiling-place': makeFunction(num_ceiling_place, "num-ceiling-place"),
+      'num-floor-place': makeFunction(num_floor_place, "num-floor-place"),
+      'num-round-place': makeFunction(num_round_place, "num-round-place"),
+      'num-round-even-place': makeFunction(num_round_even_place, "num-round-even-place"),
       'num-log': makeFunction(num_log, "num-log"),
       'num-exp': makeFunction(num_exp, "num-exp"),
       'num-exact': makeFunction(num_exact, "num-exact"),
@@ -5707,8 +5986,8 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
 
       'string-equal': makeFunction(string_equals, "string-equal"),
       'string-contains': makeFunction(string_contains, "string-contains"),
-      'string-starts-with': makeFunction(string_contains, "string-starts-with"),
-      'string-ends-with': makeFunction(string_contains, "string-ends-with"),
+      'string-starts-with': makeFunction(string_starts_with, "string-starts-with"),
+      'string-ends-with': makeFunction(string_ends_with, "string-ends-with"),
       'string-append': makeFunction(string_append, "string-append"),
       'string-length': makeFunction(string_length, "string-length"),
       'string-isnumber': makeFunction(string_isnumber, "string-isnumber"),
@@ -5720,6 +5999,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'string-replace': makeFunction(string_replace, "string-replace"),
       'string-split': makeFunction(string_split, "string-split"),
       'string-split-all': makeFunction(string_split_all, "string-split-all"),
+      'string-trim': makeFunction(string_trim, "string-trim"),
       'string-char-at': makeFunction(string_charat, "string-char-at"),
       'string-toupper': makeFunction(string_toupper, "string-toupper"),
       'string-to-upper': makeFunction(string_toupper, "string-to-upper"),
@@ -5727,6 +6007,10 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'string-to-lower': makeFunction(string_tolower, "string-to-lower"),
       'string-explode': makeFunction(string_explode, "string-explode"),
       'string-index-of': makeFunction(string_indexOf, "string-index-of"),
+      'string-find-opt': makeFunction(string_findIndexOpt, "string-find-opt"),
+      'string-find-index': makeFunction(string_findIndexOpt, "string-find-opt"),
+      'string-find': makeFunction(string_getIndex, "string-find"),
+      'string-get-index': makeFunction(string_getIndex, "string-get-index"),
       'string-to-code-point': makeFunction(string_to_code_point, "string-to-code-point"),
       'string-from-code-point': makeFunction(string_from_code_point, "string-from-code-point"),
       'string-to-code-points': makeFunction(string_to_code_points, "string-to-code-points"),
@@ -5739,11 +6023,14 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'raw-array-build-opt': makeFunction(raw_array_build_opt, "raw-array-build-opt"),
       'raw-array-get': makeFunction(raw_array_get, "raw-array-get"),
       'raw-array-sort-nums': makeFunction(raw_array_sort_nums,"raw-array-sort-nums"),
+      'raw-array-sort-by': makeFunction(raw_array_sort_by,"raw-array-sort-by"),
       'raw-array-set': makeFunction(raw_array_set, "raw-array-set"),
       'raw-array-length': makeFunction(raw_array_length, "raw-array-length"),
       'raw-array-to-list': makeFunction(raw_array_to_list, "raw-array-to-list"),
       'raw-array-from-list': makeFunction(raw_array_from_list, "raw-array-from-list"),
       'raw-array-fold': makeFunction(raw_array_fold, "raw-array-fold"),
+      'raw-array-concat': makeFunction(raw_array_concat, "raw-array-concat"),
+      'raw-array-duplicate': makeFunction(raw_array_duplicate, "raw-array-duplicate"),
       'raw-array-and-mapi': makeFunction(raw_array_and_mapi, "raw-array-and-mapi"),
       'raw-array-or-mapi': makeFunction(raw_array_or_mapi, "raw-array-or-mapi"),
       'raw-array-map': makeFunction(raw_array_map, "raw-array-map"),
@@ -5782,11 +6069,11 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'within-abs': makeFunction(equalWithinAbs, "within-abs"),
       'within-rel': makeFunction(equalWithinRel, "within-rel"),
 
-      'num-within': makeFunction(num_within_rel, "num-within"),
-      'within-now3' : makeFunction(equalWithinRelNow3, "within-now3"),
-      'within3' : makeFunction(equalWithinRel3, "within3"),
-      'within-now': makeFunction(equalWithinRelNow, "within-now"),
-      'within': makeFunction(equalWithinRel, "within"),
+      'num-within': makeFunction(num_within, "num-within"),
+      'within-now3' : makeFunction(equalWithinNow3, "within-now3"),
+      'within3' : makeFunction(equalWithin3, "within3"),
+      'within-now': makeFunction(equalWithinNow, "within-now"),
+      'within': makeFunction(equalWithin, "within"),
 
       'exn-unwrap': makeFunction(getExnValue, "exn-unwrap")
 
@@ -5795,6 +6082,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     //Export the runtime
     //String keys should be used to prevent renaming
     var thisRuntime = {
+      'builtins': builtins,
       'run': run,
       'runThunk': runThunk,
       'execThunk': execThunk,
@@ -5851,6 +6139,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'isPause'     : isPause,
 
       'pauseStack'  : pauseStack,
+      'await'       : pauseAwait,
       'schedulePause'  : schedulePause,
       'breakAll' : breakAll,
 
@@ -6026,6 +6315,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'string_indexOf': string_indexOf,
 
       'raw_array_of': raw_array_of,
+      'raw_array_build': raw_array_build,
       'raw_array_get': raw_array_get,
       'raw_array_obj_destructure': raw_array_obj_destructure,
       'raw_array_set': raw_array_set,
@@ -6058,7 +6348,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'roughly_equal_always': roughlyEqualAlways,
       'combineEquality': combineEquality,
 
-      'within': equalWithinRel, //?
+      'within': equalWithin,
 
       'makeReactor': makeReactor,
 
@@ -6153,6 +6443,7 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
       'clearParam' : clearParam,
       'stdout' : theOutsideWorld.stdout,
       'stderr' : theOutsideWorld.stderr,
+      'stdin'  : theOutsideWorld.stdin,
       'console' : CONSOLE,
 
       'makePrimAnn': makePrimAnn
@@ -6162,6 +6453,9 @@ function (Namespace, jsnums, codePoint, util, exnStackParser, loader, seedrandom
     makePrimAnn("Exactnum", jsnums.isRational);
     makePrimAnn("Roughnum", jsnums.isRoughnum);
     makePrimAnn("NumInteger", jsnums.isInteger);
+    makePrimAnn("NumNatural", function(v) {
+      return isNumber(v) && jsnums.isInteger(v) && jsnums.isNonNegative(v);
+    });
     makePrimAnn("NumRational", jsnums.isRational);
     makePrimAnn("NumPositive", jsnums.isPositive);
     makePrimAnn("NumNegative", jsnums.isNegative);

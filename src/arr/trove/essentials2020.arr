@@ -142,6 +142,7 @@ provide from G:
   string-replace,
   string-split,
   string-split-all,
+  string-trim,
   string-char-at,
   string-toupper,
   string-to-upper,

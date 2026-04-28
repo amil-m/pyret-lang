@@ -350,6 +350,7 @@
                         'flatness': 0,
                         'name': 'string-explode',
                         'typ': ['arrow', ['String'], ['List', 'String']]},
+      "string-trim":{'bind': 'fun', 'flatness': 0, 'name': 'string-trim', 'typ': 'StrUnop'},
       "string-from-code-point":{'bind': 'fun',
                                 'flatness': 0,
                                 'name': 'string-from-code-point',
